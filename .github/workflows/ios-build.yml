@@ -24,8 +24,8 @@ permissions:
 jobs:
   build-test-package:
     name: Build, Test & Package iOSCamera2.ipa
-    runs-on: macos-26
-    timeout-minutes: 35
+    runs-on: macos-26-intel
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -202,7 +202,7 @@ jobs:
           Version: 2.0.0
           Build Number: ${GITHUB_RUN_NUMBER}
           Commit SHA: ${GITHUB_SHA}
-          Runner: macos-26 (Apple Silicon)
+          Runner: macos-26-intel (Intel x86_64)
           Xcode: ${XCODE_VER}
           iOS SDK: ${SDK_VER}
           Minimum iOS: 26.0 (iPhone 17 Pro Max & iPhone 18 Pro Max; iOS 27 unlocks Styles 3 in Photos)
@@ -243,3 +243,47 @@ jobs:
             dist/iOSCamera2.ipa.sha256 \
             dist/BUILD_INFO.txt \
             --clobber
+
+  retry-unacquired-intel-once:
+    name: Retry once if GitHub cancels before assigning Intel runner
+    if: always()
+    needs: build-test-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Detect pre-run runner acquisition cancellation
+        id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_RUN_ATTEMPT}" != "1" ]]; then
+            echo "should_retry=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" > /tmp/jobs.json
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("/tmp/jobs.json", encoding="utf-8") as f:
+              data = json.load(f)
+          job = next((j for j in data.get("jobs", []) if j.get("name") == "Build, Test & Package iOSCamera2.ipa"), None)
+          if not job:
+              print("should_retry=false")
+          else:
+              retry = (
+                  job.get("status") == "completed"
+                  and job.get("conclusion") == "cancelled"
+                  and (job.get("runner_id") or 0) == 0
+                  and len(job.get("steps") or []) == 0
+              )
+              print(f"job_id={job['id']}")
+              print(f"should_retry={'true' if retry else 'false'}")
+          PY
+      - name: Retry cancelled Intel build job once
+        if: steps.classify.outputs.should_retry == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ steps.classify.outputs.job_id }}
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/rerun"
