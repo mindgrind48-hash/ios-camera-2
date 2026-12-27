@@ -55,18 +55,20 @@ final class iOSCamera2Tests: XCTestCase {
 
     @MainActor
     func testTelemetryDoesNotPublishWhenDisabledAndThrottlesAt6Hz() {
+        let base = CFAbsoluteTimeGetCurrent()
         let telemetry = CameraTelemetry(maxUpdateHz: 5.0) // 0.2s min interval
         telemetry.isPublishingEnabled = false
-        telemetry.ingest(iso: 800, now: 10.0)
+        telemetry.ingest(iso: 800, now: base)
         XCTAssertEqual(telemetry.iso, 100, "Must not publish while Pro drawer is closed")
 
         telemetry.isPublishingEnabled = true
+        telemetry.flushLatest(now: base)
         XCTAssertEqual(telemetry.iso, 800, "Opening drawer flushes latest reading")
 
-        telemetry.ingest(iso: 1600, now: 10.05)
+        telemetry.ingest(iso: 1600, now: base + 0.05)
         XCTAssertEqual(telemetry.iso, 800, "Updates faster than interval must be throttled")
 
-        telemetry.ingest(iso: 3200, now: 10.25)
+        telemetry.ingest(iso: 3200, now: base + 0.25)
         XCTAssertEqual(telemetry.iso, 3200, "Update after interval must publish")
     }
 
@@ -121,8 +123,8 @@ final class iOSCamera2Tests: XCTestCase {
         let mixed = SkinSmoothingEngine.premultipliedMix(original: gray, processed: gray, amount: 0.5, extent: extent)
         let rgba = renderer.renderToRGBA8(mixed, extent: extent)!
         let r = Double(rgba.bytes[0]) / 255.0
-        // Old broken alpha-only scaling blew 0.5 + 0.5*(1-0.5) = 0.75 (or ~1.0); fixed blend stays ~0.5!
-        XCTAssertEqual(r, 0.5, accuracy: 0.04, "Premultiplied mix must preserve brightness at 0.5, got \(r)")
+        // CIDissolveTransition performs exact linear interpolation without CIColorMatrix's w² premultiply darkening.
+        XCTAssertEqual(r, 0.5, accuracy: 0.02, "Mix must preserve brightness at 0.5, got \(r)")
     }
 
     func testStyleLookIntensityBlendPreservesBrightness() {

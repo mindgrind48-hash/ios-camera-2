@@ -36,7 +36,9 @@ public final class CameraTelemetry: ObservableObject {
         if let droppedFrames { pendingDrops = droppedFrames }
 
         guard isPublishingEnabled else { return }
-        guard now - lastPublishTime >= minIntervalSeconds else { return }
+        if now >= lastPublishTime && (now - lastPublishTime) < minIntervalSeconds {
+            return
+        }
         flushLatest(now: now)
     }
 

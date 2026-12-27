@@ -112,26 +112,20 @@ public final class SkinSmoothingEngine: @unchecked Sendable {
         return applyDetailSharpen(blended, extent: extent, amount: smoothAmount, factor: sharpnessFactor)
     }
 
-    /// Safe premultiplied-alpha linear interpolation: `processed * t + original * (1 - t)`.
-    /// Scales R, G, B, AND A identically so brightness can never blow out to 2×!
+    /// Exact Core Image linear interpolation: `original * (1 - t) + processed * t`.
+    /// Uses `CIDissolveTransition` instead of `CIColorMatrix` because `CIColorMatrix` unpremultiplies
+    /// before and re-premultiplies after (scaling both RGB and A by `w` causes a `w²` darkening bug!).
     public static func premultipliedMix(original: CIImage, processed: CIImage, amount: Double, extent: CGRect) -> CIImage {
         let t = CameraMath.clamp(amount, min: 0.0, max: 1.0)
         if t <= 0.001 { return original.cropped(to: extent) }
         if t >= 0.999 { return processed.cropped(to: extent) }
-        let w = CGFloat(t)
-        guard let mat = CIFilter(name: "CIColorMatrix"),
-              let comp = CIFilter(name: "CISourceOverCompositing") else {
+        guard let dissolve = CIFilter(name: "CIDissolveTransition") else {
             return original.cropped(to: extent)
         }
-        mat.setValue(processed.cropped(to: extent), forKey: kCIInputImageKey)
-        mat.setValue(CIVector(x: w, y: 0, z: 0, w: 0), forKey: "inputRVector")
-        mat.setValue(CIVector(x: 0, y: w, z: 0, w: 0), forKey: "inputGVector")
-        mat.setValue(CIVector(x: 0, y: 0, z: w, w: 0), forKey: "inputBVector")
-        mat.setValue(CIVector(x: 0, y: 0, z: 0, w: w), forKey: "inputAVector")
-        guard let weighted = mat.outputImage else { return original.cropped(to: extent) }
-        comp.setValue(weighted, forKey: kCIInputImageKey)
-        comp.setValue(original.cropped(to: extent), forKey: kCIInputBackgroundImageKey)
-        return comp.outputImage?.cropped(to: extent) ?? original.cropped(to: extent)
+        dissolve.setValue(original.cropped(to: extent), forKey: kCIInputImageKey)
+        dissolve.setValue(processed.cropped(to: extent), forKey: kCIInputTargetImageKey)
+        dissolve.setValue(t, forKey: kCIInputTimeKey)
+        return dissolve.outputImage?.cropped(to: extent) ?? original.cropped(to: extent)
     }
 
     public static func applySoftGlow(_ input: CIImage, intensity: Double, extent: CGRect) -> CIImage {
