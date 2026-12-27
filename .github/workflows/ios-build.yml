@@ -1,0 +1,245 @@
+name: iOS Camera 2 Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish GitHub Release with iOSCamera2.ipa"
+        required: false
+        default: "false"
+        type: string
+
+concurrency:
+  group: ios-camera-2-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-test-package:
+    name: Build, Test & Package iOSCamera2.ipa
+    runs-on: macos-26
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode toolchain & inspect SDKs
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          ls -d /Applications/Xcode*.app
+          SELECTED_XCODE="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          apps = [p for p in Path("/Applications").glob("Xcode_26*.app") if p.is_dir()]
+          if not apps:
+              apps = [p for p in Path("/Applications").glob("Xcode*.app") if p.is_dir()]
+          apps.sort(key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.name)) or (0,))
+          print(apps[-1] if apps else "")
+          PY
+          )"
+          if [ -n "$SELECTED_XCODE" ]; then
+            echo "Selecting: $SELECTED_XCODE"
+            sudo xcode-select -s "$SELECTED_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcrun simctl list devices available | grep -i iphone || true
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o /tmp/xcodegen.zip && unzip -q /tmp/xcodegen.zip -d /tmp; then
+              sudo cp /tmp/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+              sudo mkdir -p /usr/local/share/xcodegen
+              sudo cp -R /tmp/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+            else
+              brew install xcodegen
+            fi
+          fi
+          xcodegen --version
+
+      - name: Verify Metal Toolchain & compile Cam2Shaders.metal
+        run: |
+          set -euo pipefail
+          if ! xcrun -sdk iphonesimulator metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphonesimulator metal --version
+          xcrun -sdk iphonesimulator metal -c -target air64-apple-ios26.0-simulator iOSCamera2/Metal/Cam2Shaders.metal -o /tmp/Cam2Shaders_sim.air 2>&1
+          xcrun -sdk iphoneos metal -c -target air64-apple-ios26.0 iOSCamera2/Metal/Cam2Shaders.metal -o /tmp/Cam2Shaders_dev.air 2>&1
+          echo "OK: Cam2Shaders.metal compiled cleanly for Simulator and Device!"
+
+      - name: Generate iOSCamera2.xcodeproj
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          ls -la iOSCamera2.xcodeproj
+
+      - name: Run Unit Tests (iOS Simulator)
+        run: |
+          set -euo pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, re, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for rt, devs in data.get('devices', {}).items():
+              if 'iOS' not in rt:
+                  continue
+              ver = tuple(int(x) for x in re.findall(r'\d+', rt))
+              for d in devs:
+                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
+                      score = (3 if '17 Pro Max' in d['name'] else (2 if 'Pro Max' in d['name'] else 1), ver, d['name'])
+                      candidates.append((score, d['udid'], d['name'], rt))
+          if not candidates:
+              sys.exit(1)
+          candidates.sort(reverse=True)
+          print(candidates[0][1])
+          ")
+          echo "Selected Simulator UDID: $SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl bootstatus "$SIM_ID" -b
+          rm -rf build/test.xcresult
+          xcodebuild test \
+            -project iOSCamera2.xcodeproj \
+            -scheme iOSCamera2 \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -configuration Debug \
+            -resultBundlePath build/test.xcresult \
+            -parallel-testing-enabled NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            > test.log 2>&1 || {
+              echo "=== XCODEBUILD TEST ERRORS ==="
+              grep -nE "error:|BUILD FAILED|TEST FAILED|fatal error:|Test Case .* failed|XCTAssert" test.log | head -n 120 || true
+              echo "=== TEST.LOG TAIL ==="
+              tail -n 120 test.log || true
+              exit 65
+            }
+          grep -E "Executed [1-9][0-9]* tests" test.log || { echo "ERROR: Zero tests executed!"; tail -n 60 test.log; exit 1; }
+          tail -n 30 test.log
+
+      - name: Upload Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOSCamera2-logs
+          path: |
+            test.log
+            build.log
+            build/test.xcresult
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Build Release App for Device (arm64)
+        run: |
+          set -euo pipefail
+          rm -rf build
+          xcodebuild build \
+            -project iOSCamera2.xcodeproj \
+            -scheme iOSCamera2 \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO \
+            > build.log 2>&1 || {
+              echo "=== RELEASE BUILD ERRORS ==="
+              grep -nE "error:|BUILD FAILED|fatal error:" build.log | head -n 120 || true
+              echo "=== BUILD.LOG TAIL ==="
+              tail -n 120 build.log || true
+              exit 65
+            }
+          tail -n 20 build.log
+
+      - name: Validate Bundle & Package Unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/iOSCamera2.app"
+          test -d "$APP_PATH" || { echo "ERROR: Missing $APP_PATH"; exit 1; }
+          lipo -info "$APP_PATH/iOSCamera2" | tee /tmp/lipo.txt
+          grep -q "arm64" /tmp/lipo.txt || { echo "ERROR: Missing arm64 slice"; exit 1; }
+          plutil -lint "$APP_PATH/Info.plist"
+          test -s "$APP_PATH/default.metallib" || { echo "ERROR: default.metallib missing!"; exit 1; }
+          test -f "$APP_PATH/Profiles/48-12/manifest.json"
+          test -f "$APP_PATH/Profiles/45-15/manifest.json"
+          test -f "$APP_PATH/NOTICE.md"
+          test -f "$APP_PATH/LICENSE"
+
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          cd dist
+          zip -qry iOSCamera2.ipa Payload
+          unzip -t iOSCamera2.ipa | tail -n 5
+          shasum -a 256 iOSCamera2.ipa > iOSCamera2.ipa.sha256
+          shasum -a 256 -c iOSCamera2.ipa.sha256
+          cat iOSCamera2.ipa.sha256
+
+          cd ..
+          XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
+          SDK_VER=$(xcodebuild -showsdks | grep iphoneos | tail -n 1 | xargs)
+          SHA_SUM=$(awk '{print $1}' dist/iOSCamera2.ipa.sha256)
+          IPA_SIZE=$(wc -c < dist/iOSCamera2.ipa | xargs)
+          cat > dist/BUILD_INFO.txt <<EOF
+          Application: iOS Camera 2 (iOSCamera2)
+          Bundle ID: com.mindgrind.ioscamera2
+          Version: 2.0.0
+          Build Number: ${GITHUB_RUN_NUMBER}
+          Commit SHA: ${GITHUB_SHA}
+          Runner: macos-26 (Apple Silicon)
+          Xcode: ${XCODE_VER}
+          iOS SDK: ${SDK_VER}
+          Minimum iOS: 26.0 (iPhone 17 Pro Max & iPhone 18 Pro Max; iOS 27 unlocks Styles 3 in Photos)
+          Signing Status: UNSIGNED (sideload via SideStore / AltStore / Sideloadly / Feather)
+          IPA Size (bytes): ${IPA_SIZE}
+          SHA-256: ${SHA_SUM}
+          Third-Party Notice: Vendor/StylePortCore (nathanatgit/Shalielie) licensed under MITNC-1.0
+          Built At (UTC): $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          EOF
+          cat dist/BUILD_INFO.txt
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iOSCamera2-unsigned-ipa
+          path: |
+            dist/iOSCamera2.ipa
+            dist/iOSCamera2.ipa.sha256
+            dist/BUILD_INFO.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release (on tag push or manual flag)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "$TAG" == v* ]]; then
+            TAG="v2.0.0"
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" \
+            --title "iOS Camera 2 ${TAG} (Unsigned IPA)" \
+            --notes "Focused camera for iPhone 17 Pro Max & 18 Pro Max: Native Portrait depth, real-time S3 Soft Skin & GCam Subtle/Smooth retouching, Shalielie Styles 3 HEIC bridge for iOS 27 Photos, GCam Dual Exposure (simultaneous Shadows + Highlights) & HDR+ merge, and Halide-style Process Zero Bayer RAW."
+          gh release upload "$TAG" \
+            dist/iOSCamera2.ipa \
+            dist/iOSCamera2.ipa.sha256 \
+            dist/BUILD_INFO.txt \
+            --clobber
